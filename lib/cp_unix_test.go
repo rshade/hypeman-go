@@ -14,8 +14,9 @@ import (
 )
 
 // TestCpFromInstance_ArchiveKeepsExistingDstOwner checks that archive mode
-// applies the guest's ownership to what it creates, but not to an existing
-// DstPath that a directory's contents are merged into, as docker cp does.
+// applies the guest's ownership to the directories and files it creates at
+// their remapped paths, but not to an existing DstPath that a directory's
+// contents are merged into, as docker cp does.
 func TestCpFromInstance_ArchiveKeepsExistingDstOwner(t *testing.T) {
 	root := t.TempDir()
 	dst := filepath.Join(root, "exist")
@@ -49,6 +50,7 @@ func TestCpFromInstance_ArchiveKeepsExistingDstOwner(t *testing.T) {
 		Dialer: &MockWsDialer{conn: &MockWsConn{readQueue: guestStream(t,
 			guestEntry{path: "d", isDir: true, gid: gid},
 			guestEntry{path: "d/sub", isDir: true, gid: gid},
+			guestEntry{path: "d/f.txt", content: "f", gid: gid},
 		)}},
 	})
 	require.NoError(t, err)
@@ -59,4 +61,7 @@ func TestCpFromInstance_ArchiveKeepsExistingDstOwner(t *testing.T) {
 	created, err := os.Stat(filepath.Join(dst, "sub"))
 	require.NoError(t, err)
 	assert.Equal(t, gid, created.Sys().(*syscall.Stat_t).Gid, "created directory takes the guest's group")
+	file, err := os.Stat(filepath.Join(dst, "f.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, gid, file.Sys().(*syscall.Stat_t).Gid, "created file takes the guest's group")
 }
