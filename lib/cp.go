@@ -4,6 +4,7 @@ package lib
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -416,6 +417,12 @@ func copyDirToWs(ctx context.Context, cfg CpConfig, ws WsConn, srcPath, dstPath,
 //	    DstPath:    "./local-output.txt",
 //	})
 func CpFromInstance(ctx context.Context, cfg CpConfig, opts CpFromInstanceOptions) error {
+	dstInfo, statErr := os.Stat(opts.DstPath)
+	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return fmt.Errorf("stat destination: %w", statErr)
+	}
+	dstIsDir := statErr == nil && dstInfo.IsDir()
+
 	// Build WebSocket URL
 	wsURL, err := buildWsURL(cfg.BaseURL, opts.InstanceID)
 	if err != nil {
@@ -456,6 +463,7 @@ func CpFromInstance(ctx context.Context, cfg CpConfig, opts CpFromInstanceOption
 
 	var currentFile *os.File
 	var currentHeader *cpFileHeader
+	var currentTarget string
 	var bytesReceived int64
 	var receivedFinal bool
 
@@ -498,18 +506,20 @@ func CpFromInstance(ctx context.Context, cfg CpConfig, opts CpFromInstanceOption
 				}
 				currentHeader = &header
 
-				// Sanitize server-provided path to prevent path traversal attacks
-				targetPath, err := sanitizePath(opts.DstPath, header.Path)
+				targetPath, err := cpFromTarget(opts.DstPath, dstIsDir, header)
 				if err != nil {
-					return fmt.Errorf("invalid path from server: %w", err)
+					return err
 				}
 
 				if header.IsDir {
 					if err := os.MkdirAll(targetPath, fs.FileMode(header.Mode)); err != nil {
 						return fmt.Errorf("create directory %s: %w", targetPath, err)
 					}
-					// Apply ownership if archive mode
-					if opts.Archive {
+					// Apply ownership if archive mode, but leave an existing DstPath
+					// that a directory's contents are merged into as it was, as
+					// docker cp does.
+					mergedIntoDst := dstIsDir && targetPath == filepath.Clean(opts.DstPath)
+					if opts.Archive && !mergedIntoDst {
 						os.Chown(targetPath, int(header.Uid), int(header.Gid))
 					}
 			} else if header.IsSymlink {
@@ -538,6 +548,7 @@ func CpFromInstance(ctx context.Context, cfg CpConfig, opts CpFromInstanceOption
 						return fmt.Errorf("create file %s: %w", targetPath, err)
 					}
 					currentFile = f
+					currentTarget = targetPath
 					// Notify file start
 					if opts.Callbacks != nil && opts.Callbacks.OnFileStart != nil {
 						opts.Callbacks.OnFileStart(header.Path, header.Size)
@@ -553,15 +564,13 @@ func CpFromInstance(ctx context.Context, cfg CpConfig, opts CpFromInstanceOption
 				if currentFile != nil {
 					currentFile.Close()
 					if currentHeader != nil {
-						// Path was already validated when file was created
-						targetPath, _ := sanitizePath(opts.DstPath, currentHeader.Path)
 						if currentHeader.Mtime > 0 {
 							mtime := time.Unix(currentHeader.Mtime, 0)
-							os.Chtimes(targetPath, mtime, mtime)
+							os.Chtimes(currentTarget, mtime, mtime)
 						}
 						// Apply ownership if archive mode
 						if opts.Archive {
-							os.Chown(targetPath, int(currentHeader.Uid), int(currentHeader.Gid))
+							os.Chown(currentTarget, int(currentHeader.Uid), int(currentHeader.Gid))
 						}
 						// Notify file end
 						if opts.Callbacks != nil && opts.Callbacks.OnFileEnd != nil {
@@ -611,6 +620,31 @@ func CpFromInstance(ctx context.Context, cfg CpConfig, opts CpFromInstanceOption
 		return fmt.Errorf("copy stream ended without completion marker")
 	}
 	return nil
+}
+
+// cpFromTarget maps a path sent by the guest onto the local destination.
+// The guest sends paths relative to the source's parent: a file source arrives
+// as its own name, a directory source as "d", "d/a.txt", and so on. DstPath is
+// the final path of the source, so the leading component is replaced by
+// DstPath. A file copied to an existing directory keeps its name and lands
+// inside it; a DstPath ending in a separator or "." must be such a directory.
+func cpFromTarget(dstPath string, dstIsDir bool, header cpFileHeader) (string, error) {
+	// Sanitize server-provided path to prevent path traversal attacks
+	nested, err := sanitizePath(dstPath, header.Path)
+	if err != nil {
+		return "", fmt.Errorf("invalid path from server: %w", err)
+	}
+	_, rest, found := strings.Cut(filepath.ToSlash(filepath.Clean(header.Path)), "/")
+	if !found && !header.IsDir {
+		if dstIsDir {
+			return nested, nil
+		}
+		if strings.HasSuffix(dstPath, "/") || strings.HasSuffix(dstPath, string(filepath.Separator)) ||
+			filepath.Base(dstPath) == "." {
+			return "", fmt.Errorf("destination directory %s does not exist", dstPath)
+		}
+	}
+	return filepath.Join(dstPath, filepath.FromSlash(rest)), nil
 }
 
 // sanitizePath ensures the path doesn't escape the base directory.
